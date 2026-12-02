@@ -1,5 +1,5 @@
-// reaparr: on a cron schedule, checks Jellyfin's activity log and current
-// watched state to find fully-played titles whose grace period has
+// reaparr: on a cron schedule, checks Jellyfin's current watched state
+// and last-played dates to find fully-played titles whose grace period has
 // elapsed, then deletes them via Radarr/Sonarr. Never touches qBittorrent
 // or Jellyfin's own library.
 //

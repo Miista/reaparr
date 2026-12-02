@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"sort"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,13 +12,12 @@ import (
 )
 
 // fakeJellyfinConfig describes everything a test's fake Jellyfin server
-// needs to serve: which users exist, what each has played, and what
-// playback-stopped events are in the activity log.
+// needs to serve: which users exist and what each has played (with that
+// user's LastPlayedDate in UserData).
 type fakeJellyfinConfig struct {
-	users           []jellyfinUser
-	itemsByUser     map[string][]jellyfinItem // userID -> played items
-	activityEntries []jellyfinActivityEntry
-	seriesByID      map[string]jellyfinItem // seriesID -> series item (for seriesTvdbID lookups)
+	users       []jellyfinUser
+	itemsByUser map[string][]jellyfinItem // userID -> played items
+	seriesByID  map[string]jellyfinItem   // seriesID -> series item (for seriesTvdbID lookups)
 }
 
 func newFakeJellyfin(t *testing.T, cfg fakeJellyfinConfig) *jellyfinClient {
@@ -46,27 +43,6 @@ func newFakeJellyfin(t *testing.T, cfg fakeJellyfinConfig) *jellyfinClient {
 				items = append(items, item)
 			}
 			json.NewEncoder(w).Encode(jellyfinItemsResponse{Items: items})
-
-		case r.URL.Path == "/System/ActivityLog/Entries":
-			// Real Jellyfin always returns these newest-first, hardcoded
-			// server-side with no way to override it (confirmed against
-			// this exact server version's source) — latestStopEvents
-			// relies on that ordering, so the fake must enforce it too,
-			// regardless of what order a test lists activityEntries in.
-			sorted := append([]jellyfinActivityEntry(nil), cfg.activityEntries...)
-			sort.Slice(sorted, func(i, j int) bool { return sorted[i].Date.After(sorted[j].Date) })
-
-			startIndex, _ := strconv.Atoi(r.URL.Query().Get("startIndex"))
-			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-			end := startIndex + limit
-			if end > len(sorted) {
-				end = len(sorted)
-			}
-			var page []jellyfinActivityEntry
-			if startIndex < len(sorted) {
-				page = sorted[startIndex:end]
-			}
-			json.NewEncoder(w).Encode(jellyfinActivityResponse{Items: page, TotalRecordCount: len(cfg.activityEntries)})
 
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -150,11 +126,8 @@ func TestSweepOnce_DeletesMovieWatchedAndStoppedBeforeGracePeriod(t *testing.T) 
 			"u1": {{
 				ID: "jf-movie-1", Name: "Old Movie", Type: "Movie",
 				ProviderIds: jellyfinProviders{Tmdb: "999"},
-				UserData:    jellyfinUserData{Played: true},
+				UserData:    playedAt(now.Add(-48 * time.Hour)),
 			}},
-		},
-		activityEntries: []jellyfinActivityEntry{
-			{Type: "VideoPlaybackStopped", ItemID: "jf-movie-1", Date: now.Add(-48 * time.Hour)},
 		},
 	})
 
@@ -189,11 +162,8 @@ func TestSweepOnce_LeavesItemAlone_StoppedButNotPastGracePeriod(t *testing.T) {
 	jellyfin := newFakeJellyfin(t, fakeJellyfinConfig{
 		users: []jellyfinUser{{ID: "u1", Name: "admin"}},
 		itemsByUser: map[string][]jellyfinItem{
-			"u1": {{ID: "jf-movie-1", Name: "Recent Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: jellyfinUserData{Played: true}}},
-		},
-		activityEntries: []jellyfinActivityEntry{
-			// stopped only 1 hour ago — well within a 7-day grace period
-			{Type: "VideoPlaybackStopped", ItemID: "jf-movie-1", Date: now.Add(-1 * time.Hour)},
+			// played only 1 hour ago — well within a 7-day grace period
+			"u1": {{ID: "jf-movie-1", Name: "Recent Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: playedAt(now.Add(-1 * time.Hour))}},
 		},
 	})
 
@@ -249,21 +219,14 @@ func TestSweepOnce_LeavesItemAlone_StoppedButNotPastGracePeriod(t *testing.T) {
 	}
 }
 
-// This is the core safety property of the whole design: an item that
-// stopped playing long ago but ISN'T currently Played=true (abandoned
-// partway, or unplayed again after a partial rewatch) must never be
-// deleted — set A alone (stop events) says nothing about completion.
-func TestSweepOnce_IgnoresOldStopEvent_IfNotCurrentlyPlayed(t *testing.T) {
-	now := time.Now().UTC()
-
+// This is the core safety property of the whole design: a title that was
+// started long ago but ISN'T currently Played=true (abandoned partway) is
+// not in Jellyfin's IsPlayed list, so it must never be deleted.
+func TestSweepOnce_IgnoresStartedButUnfinished(t *testing.T) {
 	jellyfin := newFakeJellyfin(t, fakeJellyfinConfig{
 		users: []jellyfinUser{{ID: "u1", Name: "admin"}},
 		itemsByUser: map[string][]jellyfinItem{
 			"u1": {}, // nothing currently played
-		},
-		activityEntries: []jellyfinActivityEntry{
-			// stopped (abandoned) long ago, but never finished
-			{Type: "VideoPlaybackStopped", ItemID: "jf-movie-1", Date: now.Add(-48 * time.Hour)},
 		},
 	})
 
@@ -286,20 +249,19 @@ func TestSweepOnce_IgnoresOldStopEvent_IfNotCurrentlyPlayed(t *testing.T) {
 	}
 }
 
-// Mirrors the real bug hit in production: an abandoned session (stop event,
-// Played=false) followed by a genuine finish later must be judged on
-// CURRENT Played state, not any specific historical stop event alone.
-func TestSweepOnce_UsesLatestStopEvent_WhenMultipleExist(t *testing.T) {
+// When several counted users have played a movie, the grace period counts
+// from whoever played it most recently, not whoever comes first.
+func TestSweepOnce_UsesLatestLastPlayedAcrossUsers(t *testing.T) {
 	now := time.Now().UTC()
+	movie := func(at time.Time) []jellyfinItem {
+		return []jellyfinItem{{ID: "jf-movie-1", Name: "Rewatched Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: playedAt(at)}}
+	}
 
 	jellyfin := newFakeJellyfin(t, fakeJellyfinConfig{
-		users: []jellyfinUser{{ID: "u1", Name: "admin"}},
+		users: []jellyfinUser{{ID: "u1", Name: "first"}, {ID: "u2", Name: "second"}},
 		itemsByUser: map[string][]jellyfinItem{
-			"u1": {{ID: "jf-movie-1", Name: "Rewatched Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: jellyfinUserData{Played: true}}},
-		},
-		activityEntries: []jellyfinActivityEntry{
-			{Type: "VideoPlaybackStopped", ItemID: "jf-movie-1", Date: now.Add(-72 * time.Hour)}, // abandoned attempt
-			{Type: "VideoPlaybackStopped", ItemID: "jf-movie-1", Date: now.Add(-2 * time.Hour)},  // the real finish
+			"u1": movie(now.Add(-72 * time.Hour)),
+			"u2": movie(now.Add(-2 * time.Hour)),
 		},
 	})
 
@@ -317,16 +279,14 @@ func TestSweepOnce_UsesLatestStopEvent_WhenMultipleExist(t *testing.T) {
 	defer arrSrv.Close()
 
 	arr := &arrClient{radarrURL: arrSrv.URL, radarrAPIKey: "k", sonarrURL: arrSrv.URL, sonarrAPIKey: "k", httpClient: arrSrv.Client(), log: testLogger(t)}
-	// grace period of 24h: the latest (real) stop event is only 2h old, so
-	// this must NOT be deleted yet, even though the OLDER stop event is
-	// well past 24h. Using the wrong (earliest) stop event would wrongly
-	// delete this.
+	// grace period of 24h: u2 played it only 2h ago, so this must NOT be
+	// deleted yet, even though u1's play is well past 24h.
 	sw := &sweeper{jellyfin: jellyfin, arr: arr, moviesGracePeriod: 24 * time.Hour, tvGracePeriod: 24 * time.Hour, log: testLogger(t)}
 
 	sw.sweepOnce()
 
 	if got := atomic.LoadInt32(&deleteCalls); got != 0 {
-		t.Fatalf("expected 0 delete calls — latest stop event hasn't cleared the grace period, got %d", got)
+		t.Fatalf("expected 0 delete calls — the latest play hasn't cleared the grace period, got %d", got)
 	}
 }
 
@@ -336,10 +296,7 @@ func TestSweepOnce_MovieNotInRadarr_IsSkippedNotRetried(t *testing.T) {
 	jellyfin := newFakeJellyfin(t, fakeJellyfinConfig{
 		users: []jellyfinUser{{ID: "u1", Name: "admin"}},
 		itemsByUser: map[string][]jellyfinItem{
-			"u1": {{ID: "jf-movie-1", Name: "Untracked Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "12345"}, UserData: jellyfinUserData{Played: true}}},
-		},
-		activityEntries: []jellyfinActivityEntry{
-			{Type: "VideoPlaybackStopped", ItemID: "jf-movie-1", Date: now.Add(-48 * time.Hour)},
+			"u1": {{ID: "jf-movie-1", Name: "Untracked Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "12345"}, UserData: playedAt(now.Add(-48 * time.Hour))}},
 		},
 	})
 
@@ -368,16 +325,9 @@ func TestSweepOnce_EpisodeIgnored_WhenSonarrNotConfigured(t *testing.T) {
 				{
 					ID: "jf-episode-1", Name: "S01E01", Type: "Episode",
 					SeriesID: "jf-series-1", SeriesName: "Some Show",
-					UserData: jellyfinUserData{Played: true},
+					UserData: playedAt(now.Add(-48 * time.Hour)),
 				},
 			}})
-		case r.URL.Path == "/System/ActivityLog/Entries":
-			json.NewEncoder(w).Encode(jellyfinActivityResponse{
-				Items: []jellyfinActivityEntry{
-					{Type: "VideoPlaybackStopped", ItemID: "jf-episode-1", Date: now.Add(-48 * time.Hour)},
-				},
-				TotalRecordCount: 1,
-			})
 		case r.URL.Path == "/Items" && r.URL.Query().Get("Ids") == "jf-series-1":
 			seriesLookupCalled = true
 			json.NewEncoder(w).Encode(jellyfinItemsResponse{Items: []jellyfinItem{
@@ -413,28 +363,20 @@ func TestSweepOnce_EpisodeIgnored_WhenSonarrNotConfigured(t *testing.T) {
 	}
 }
 
-func TestSweepOnce_ActivityLogPagination(t *testing.T) {
-	now := time.Now().UTC()
-
-	// Build more entries than one page to exercise pagination.
-	var entries []jellyfinActivityEntry
-	for i := 0; i < activityLogPageSize+10; i++ {
-		entries = append(entries, jellyfinActivityEntry{Type: "SessionStarted", ItemID: "", Date: now.Add(-time.Duration(i) * time.Minute)})
-	}
-	entries = append(entries, jellyfinActivityEntry{Type: "VideoPlaybackStopped", ItemID: "jf-movie-1", Date: now.Add(-48 * time.Hour)})
-
+// Played with no LastPlayedDate gives the grace period nothing to count
+// from, so the movie is skipped rather than treated as long overdue.
+func TestSweepOnce_PlayedWithoutLastPlayedDate_IsSkipped(t *testing.T) {
 	jellyfin := newFakeJellyfin(t, fakeJellyfinConfig{
 		users: []jellyfinUser{{ID: "u1", Name: "admin"}},
 		itemsByUser: map[string][]jellyfinItem{
-			"u1": {{ID: "jf-movie-1", Name: "Paginated Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: jellyfinUserData{Played: true}}},
+			"u1": {{ID: "jf-movie-1", Name: "Undated Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: jellyfinUserData{Played: true}}},
 		},
-		activityEntries: entries,
 	})
 
 	var deleteCalls int32
 	arrSrv := httptest.NewServer(withHardlinksEnabled(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie" {
-			json.NewEncoder(w).Encode([]radarrMovie{{ID: 42, Title: "Paginated Movie", TmdbID: 999}})
+			json.NewEncoder(w).Encode([]radarrMovie{{ID: 42, Title: "Undated Movie", TmdbID: 999}})
 			return
 		}
 		if r.Method == http.MethodDelete {
@@ -449,8 +391,8 @@ func TestSweepOnce_ActivityLogPagination(t *testing.T) {
 
 	sw.sweepOnce()
 
-	if got := atomic.LoadInt32(&deleteCalls); got != 1 {
-		t.Fatalf("expected the paginated-in stop event to be found and deleted, got %d delete calls", got)
+	if got := atomic.LoadInt32(&deleteCalls); got != 0 {
+		t.Fatalf("expected no delete for a played movie with no last-played date, got %d delete calls", got)
 	}
 }
 
@@ -464,14 +406,10 @@ func TestSweepOnce_RadarrUnsafe_DoesNotBlockSonarr(t *testing.T) {
 		users: []jellyfinUser{{ID: "u1", Name: "admin"}},
 		itemsByUser: map[string][]jellyfinItem{
 			"u1": {
-				{ID: "jf-movie-1", Name: "Old Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: jellyfinUserData{Played: true}},
+				{ID: "jf-movie-1", Name: "Old Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: playedAt(now.Add(-48 * time.Hour))},
 				playedEpisode("e1", 1, 1),
-				playedEpisode("e2", 1, 2),
+				episodePlayedAt("e2", 1, 2, now.Add(-48*time.Hour)),
 			},
-		},
-		activityEntries: []jellyfinActivityEntry{
-			{Type: "VideoPlaybackStopped", ItemID: "jf-movie-1", Date: now.Add(-48 * time.Hour)},
-			{Type: "VideoPlaybackStopped", ItemID: "e2", Date: now.Add(-48 * time.Hour)},
 		},
 		seriesByID: map[string]jellyfinItem{
 			"jf-series-1": {ID: "jf-series-1", Type: "Series", ProviderIds: jellyfinProviders{Tvdb: "410092"}},
@@ -513,10 +451,7 @@ func TestSweepOnce_SonarrUnsafe_DoesNotBlockRadarr(t *testing.T) {
 	jellyfin := newFakeJellyfin(t, fakeJellyfinConfig{
 		users: []jellyfinUser{{ID: "u1", Name: "admin"}},
 		itemsByUser: map[string][]jellyfinItem{
-			"u1": {{ID: "jf-movie-1", Name: "Old Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: jellyfinUserData{Played: true}}},
-		},
-		activityEntries: []jellyfinActivityEntry{
-			{Type: "VideoPlaybackStopped", ItemID: "jf-movie-1", Date: now.Add(-48 * time.Hour)},
+			"u1": {{ID: "jf-movie-1", Name: "Old Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: playedAt(now.Add(-48 * time.Hour))}},
 		},
 	})
 
@@ -579,12 +514,9 @@ func TestSweepOnce_UsesShorterMoviesGracePeriod(t *testing.T) {
 	jellyfin := newFakeJellyfin(t, fakeJellyfinConfig{
 		users: []jellyfinUser{{ID: "u1", Name: "admin"}},
 		itemsByUser: map[string][]jellyfinItem{
-			"u1": {{ID: "jf-movie-1", Name: "Quick Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: jellyfinUserData{Played: true}}},
-		},
-		activityEntries: []jellyfinActivityEntry{
-			// stopped 3 days ago: past a 2-day movies grace period, but
-			// NOT past a 7-day TV grace period.
-			{Type: "VideoPlaybackStopped", ItemID: "jf-movie-1", Date: now.Add(-3 * 24 * time.Hour)},
+			// played 3 days ago: past a 2-day movies grace period, but NOT
+			// past a 7-day TV grace period.
+			"u1": {{ID: "jf-movie-1", Name: "Quick Movie", Type: "Movie", ProviderIds: jellyfinProviders{Tmdb: "999"}, UserData: playedAt(now.Add(-3 * 24 * time.Hour))}},
 		},
 	})
 
@@ -620,13 +552,10 @@ func TestSweepOnce_UsesLongerTVGracePeriod(t *testing.T) {
 	jellyfin := newFakeJellyfin(t, fakeJellyfinConfig{
 		users: []jellyfinUser{{ID: "u1", Name: "admin"}},
 		itemsByUser: map[string][]jellyfinItem{
-			"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)},
-		},
-		activityEntries: []jellyfinActivityEntry{
-			// stopped 3 days ago: past a 2-day movies grace period, but
-			// NOT past a 7-day TV grace period. If seasons were wrongly
-			// judged against moviesGracePeriod, this would be deleted.
-			{Type: "VideoPlaybackStopped", ItemID: "e2", Date: now.Add(-3 * 24 * time.Hour)},
+			// played 3 days ago: past a 2-day movies grace period, but NOT
+			// past a 7-day TV grace period. If seasons were wrongly judged
+			// against moviesGracePeriod, this would be deleted.
+			"u1": {playedEpisode("e1", 1, 1), episodePlayedAt("e2", 1, 2, now.Add(-3*24*time.Hour))},
 		},
 		seriesByID: map[string]jellyfinItem{
 			"jf-series-1": {ID: "jf-series-1", Type: "Series", ProviderIds: jellyfinProviders{Tvdb: "410092"}},

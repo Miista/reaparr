@@ -13,7 +13,7 @@ func watchedSeason1Sweeper(t *testing.T) (*fakeSonarr, *sweeper) {
 	sonarr, srv := newFakeSonarr(t, season1())
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)}},
-		[]jellyfinActivityEntry{stopped("e2", 48*time.Hour)},
+		[]lastPlayed{stopped("e2", 48*time.Hour)},
 		srv)
 	sw.keepTag = "reaparr-keep"
 	return sonarr, sw

@@ -24,6 +24,13 @@ func playedEpisode(id string, season, episode int) jellyfinItem {
 	}
 }
 
+// episodePlayedAt is playedEpisode last played at at.
+func episodePlayedAt(id string, season, episode int, at time.Time) jellyfinItem {
+	e := playedEpisode(id, season, episode)
+	e.UserData = playedAt(at)
+	return e
+}
+
 // fakeSonarr serves one series (id 7, tvdb 410092) with the given episodes
 // and records every write it receives.
 type fakeSonarr struct {
@@ -128,7 +135,7 @@ func season1() []sonarrEpisode {
 	}
 }
 
-func newSeasonSweeper(t *testing.T, users map[string][]jellyfinItem, stops []jellyfinActivityEntry, sonarrSrv *httptest.Server) *sweeper {
+func newSeasonSweeper(t *testing.T, users map[string][]jellyfinItem, stops []lastPlayed, sonarrSrv *httptest.Server) *sweeper {
 	t.Helper()
 	var jfUsers []jellyfinUser
 	for id := range users {
@@ -137,9 +144,8 @@ func newSeasonSweeper(t *testing.T, users map[string][]jellyfinItem, stops []jel
 	sort.Slice(jfUsers, func(i, j int) bool { return jfUsers[i].ID < jfUsers[j].ID })
 
 	jellyfin := newFakeJellyfin(t, fakeJellyfinConfig{
-		users:           jfUsers,
-		itemsByUser:     users,
-		activityEntries: stops,
+		users:       jfUsers,
+		itemsByUser: withLastPlayed(users, stops),
 		seriesByID: map[string]jellyfinItem{
 			"jf-series-1": {ID: "jf-series-1", Type: "Series", ProviderIds: jellyfinProviders{Tvdb: "410092"}},
 		},
@@ -148,15 +154,47 @@ func newSeasonSweeper(t *testing.T, users map[string][]jellyfinItem, stops []jel
 	return &sweeper{jellyfin: jellyfin, arr: arr, moviesGracePeriod: 24 * time.Hour, tvGracePeriod: 24 * time.Hour, log: testLogger(t)}
 }
 
-func stopped(id string, ago time.Duration) jellyfinActivityEntry {
-	return jellyfinActivityEntry{Type: "VideoPlaybackStopped", ItemID: id, Date: time.Now().UTC().Add(-ago)}
+// lastPlayed is a fixture: item id was last played at at.
+type lastPlayed struct {
+	id string
+	at time.Time
+}
+
+// stopped says item id was last played ago (applied to every user that has
+// it played — see withLastPlayed).
+func stopped(id string, ago time.Duration) lastPlayed {
+	return lastPlayed{id: id, at: time.Now().UTC().Add(-ago)}
+}
+
+// withLastPlayed returns a copy of users with each listed item's
+// UserData.LastPlayedDate set, for every user that has it.
+func withLastPlayed(users map[string][]jellyfinItem, stops []lastPlayed) map[string][]jellyfinItem {
+	out := make(map[string][]jellyfinItem, len(users))
+	for u, items := range users {
+		cp := append([]jellyfinItem(nil), items...)
+		for i := range cp {
+			for _, s := range stops {
+				if s.id == cp[i].ID {
+					at := s.at
+					cp[i].UserData.LastPlayedDate = &at
+				}
+			}
+		}
+		out[u] = cp
+	}
+	return out
+}
+
+// playedAt is UserData for an item played (finished) at at.
+func playedAt(at time.Time) jellyfinUserData {
+	return jellyfinUserData{Played: true, LastPlayedDate: &at}
 }
 
 func TestSeason_FullyWatched_DeletesFilesAndUnmonitors_NeverSeries(t *testing.T) {
 	sonarr, srv := newFakeSonarr(t, season1())
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)}},
-		[]jellyfinActivityEntry{stopped("e1", 72*time.Hour), stopped("e2", 48*time.Hour)},
+		[]lastPlayed{stopped("e1", 72*time.Hour), stopped("e2", 48*time.Hour)},
 		srv)
 
 	sw.sweepOnce()
@@ -179,7 +217,7 @@ func TestSeason_PartiallyWatched_IsNotDue(t *testing.T) {
 	sonarr, srv := newFakeSonarr(t, season1())
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1)}}, // episode 2 unwatched
-		[]jellyfinActivityEntry{stopped("e1", 72*time.Hour)},
+		[]lastPlayed{stopped("e1", 72*time.Hour)},
 		srv)
 
 	due, err := sw.findDue()
@@ -201,7 +239,7 @@ func TestSeason_UnairedEpisode_IsNotDue(t *testing.T) {
 	_, srv := newFakeSonarr(t, episodes)
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)}},
-		[]jellyfinActivityEntry{stopped("e2", 48*time.Hour)},
+		[]lastPlayed{stopped("e2", 48*time.Hour)},
 		srv)
 
 	if due, _ := sw.findDue(); len(due) != 0 {
@@ -214,7 +252,7 @@ func TestSeason_EpisodeWithoutFile_IsNotDue(t *testing.T) {
 	_, srv := newFakeSonarr(t, episodes)
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)}},
-		[]jellyfinActivityEntry{stopped("e2", 48*time.Hour)},
+		[]lastPlayed{stopped("e2", 48*time.Hour)},
 		srv)
 
 	if due, _ := sw.findDue(); len(due) != 0 {
@@ -231,7 +269,7 @@ func TestSeason_WatchedAcrossUsers_IsDue(t *testing.T) {
 			"u1": {playedEpisode("e1", 1, 1)},
 			"u2": {playedEpisode("e2", 1, 2)},
 		},
-		[]jellyfinActivityEntry{stopped("e1", 72*time.Hour), stopped("e2", 48*time.Hour)},
+		[]lastPlayed{stopped("e1", 72*time.Hour), stopped("e2", 48*time.Hour)},
 		srv)
 
 	due, err := sw.findDue()
@@ -255,7 +293,7 @@ func TestSeason_MultiEpisodeFile_CoversRange(t *testing.T) {
 	double.IndexNumberEnd = intPtr(2)
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {double}},
-		[]jellyfinActivityEntry{stopped("e1", 48*time.Hour)},
+		[]lastPlayed{stopped("e1", 48*time.Hour)},
 		srv)
 
 	sw.sweepOnce()
@@ -271,7 +309,7 @@ func TestSeason_GraceUsesLatestEpisodeStop(t *testing.T) {
 	_, srv := newFakeSonarr(t, season1())
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)}},
-		[]jellyfinActivityEntry{stopped("e1", 72*time.Hour), stopped("e2", 2*time.Hour)}, // grace is 24h
+		[]lastPlayed{stopped("e1", 72*time.Hour), stopped("e2", 2*time.Hour)}, // grace is 24h
 		srv)
 
 	if due, _ := sw.findDue(); len(due) != 0 {
@@ -307,7 +345,7 @@ func TestSeason_SonarrUnsafe_ListedWithReason(t *testing.T) {
 	sonarr.hardlinksDisabled = true
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)}},
-		[]jellyfinActivityEntry{stopped("e2", 48*time.Hour)},
+		[]lastPlayed{stopped("e2", 48*time.Hour)},
 		srv)
 
 	due, err := sw.findDue()
@@ -325,7 +363,7 @@ func TestSeason_WithinGrace_IsCandidateButNotDue(t *testing.T) {
 	sonarr, srv := newFakeSonarr(t, season1())
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)}},
-		[]jellyfinActivityEntry{stopped("e2", 2*time.Hour)}, // grace is 24h
+		[]lastPlayed{stopped("e2", 2*time.Hour)}, // grace is 24h
 		srv)
 
 	candidates, err := sw.findCandidates()
@@ -349,7 +387,7 @@ func TestSeason_PartiallyWatched_IsNotCandidate(t *testing.T) {
 	_, srv := newFakeSonarr(t, season1())
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1)}},
-		[]jellyfinActivityEntry{stopped("e1", 2*time.Hour)},
+		[]lastPlayed{stopped("e1", 2*time.Hour)},
 		srv)
 
 	if candidates, _ := sw.findCandidates(); len(candidates) != 0 {
@@ -363,7 +401,7 @@ func TestManualDelete_IgnoresGracePeriod(t *testing.T) {
 	sonarr, srv := newFakeSonarr(t, season1())
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)}},
-		[]jellyfinActivityEntry{stopped("e2", 5*time.Minute)}, // grace is 24h
+		[]lastPlayed{stopped("e2", 5*time.Minute)}, // grace is 24h
 		srv)
 
 	d, ok, err := sw.findOneCandidate(seasonItemID("jf-series-1", 1))
@@ -386,7 +424,7 @@ func TestKeeper_SeriesTagged_IsNeverDeleted(t *testing.T) {
 	sonarr.seriesTags = []int{5}
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)}},
-		[]jellyfinActivityEntry{stopped("e2", 48*time.Hour)},
+		[]lastPlayed{stopped("e2", 48*time.Hour)},
 		srv)
 	sw.keepTag = "reaparr-keep"
 
@@ -409,7 +447,7 @@ func TestKeeper_TagLookupFails_DeletesNothing(t *testing.T) {
 	sonarr.tagsFail = true
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)}},
-		[]jellyfinActivityEntry{stopped("e2", 48*time.Hour)},
+		[]lastPlayed{stopped("e2", 48*time.Hour)},
 		srv)
 	sw.keepTag = "reaparr-keep"
 
@@ -472,7 +510,7 @@ func TestLibrary_ListsKeptAndUnkeeps(t *testing.T) {
 	sonarr.seriesTags = []int{5}
 	sw := newSeasonSweeper(t,
 		map[string][]jellyfinItem{"u1": {playedEpisode("e1", 1, 1), playedEpisode("e2", 1, 2)}},
-		[]jellyfinActivityEntry{stopped("e2", 48*time.Hour)}, // past the 24h grace
+		[]lastPlayed{stopped("e2", 48*time.Hour)}, // past the 24h grace
 		srv)
 	sw.keepTag = "reaparr-keep"
 

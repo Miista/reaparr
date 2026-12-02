@@ -71,33 +71,38 @@ func TestCurrentlyPlayedItems_UnknownUsersOnlyErrors(t *testing.T) {
 	}
 }
 
-// An excluded user's playback must not touch an item's timestamp: C's newer
-// stop event can't shadow A's, and an item only C stopped has no event.
-func TestLatestStopEvents_IgnoresExcludedUsers(t *testing.T) {
+// An item played by several users takes the latest LastPlayedDate among
+// the counted users only: excluded C's newer play can't shadow A's and B's.
+func TestCurrentlyPlayedItems_LatestDateAmongCountedUsers(t *testing.T) {
 	now := time.Now().UTC()
+	shared := func(ago time.Duration) []jellyfinItem {
+		return []jellyfinItem{{ID: "shared", Name: "shared", Type: "Movie", UserData: playedAt(now.Add(-ago))}}
+	}
 	jf := newFakeJellyfin(t, fakeJellyfinConfig{
-		activityEntries: []jellyfinActivityEntry{
-			{Type: "VideoPlaybackStopped", ItemID: "shared", UserID: "uc", Date: now.Add(-1 * time.Hour)},
-			// Dashed + upper-case, as the activity log may spell /Users' "ua".
-			{Type: "VideoPlaybackStopped", ItemID: "shared", UserID: "U-A", Date: now.Add(-48 * time.Hour)},
-			{Type: "VideoPlaybackStopped", ItemID: "only-c", UserID: "uc", Date: now.Add(-2 * time.Hour)},
+		users: []jellyfinUser{{ID: "ua", Name: "A"}, {ID: "ub", Name: "B"}, {ID: "uc", Name: "C"}},
+		itemsByUser: map[string][]jellyfinItem{
+			"ua": shared(48 * time.Hour), "ub": shared(24 * time.Hour), "uc": shared(1 * time.Hour),
 		},
 	})
 
-	got, err := jf.latestStopEvents(map[string]bool{normalizeUserID("ua"): true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || !got["shared"].Equal(now.Add(-48*time.Hour)) {
-		t.Fatalf("expected only A's event for 'shared', got %v", got)
+	lastPlayed := func(users []string) time.Time {
+		t.Helper()
+		sw := &sweeper{jellyfin: jf, jellyfinUsers: users, log: testLogger(t)}
+		items, err := sw.currentlyPlayedItems()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 1 || items[0].UserData.LastPlayedDate == nil {
+			t.Fatalf("expected one dated item, got %+v", items)
+		}
+		return *items[0].UserData.LastPlayedDate
 	}
 
-	all, err := jf.latestStopEvents(nil)
-	if err != nil {
-		t.Fatal(err)
+	if got := lastPlayed([]string{"a", "b"}); !got.Equal(now.Add(-24 * time.Hour)) {
+		t.Fatalf("expected B's date (latest of A and B), got %v", got)
 	}
-	if len(all) != 2 || !all["shared"].Equal(now.Add(-1*time.Hour)) {
-		t.Fatalf("nil filter should include everyone, got %v", all)
+	if got := lastPlayed(nil); !got.Equal(now.Add(-1 * time.Hour)) {
+		t.Fatalf("no filter should take C's latest date, got %v", got)
 	}
 }
 

@@ -1,5 +1,5 @@
 const SERVICES = [
-  { id: 'jellyfin', name: 'Jellyfin', hue: 290, required: true, desc: 'Reaparr needs Jellyfin for watch state and the activity log.' },
+  { id: 'jellyfin', name: 'Jellyfin', hue: 290, required: true, desc: 'Reaparr needs Jellyfin for watch state.' },
   { id: 'seerr', name: 'Seerr', hue: 150, required: true, desc: 'After deletions, Reaparr cleans up the stale requests Seerr leaves behind for media that no longer exists.' },
   { id: 'radarr', name: 'Radarr', hue: 60, required: false, desc: 'Leave blank for a TV-only deployment. At least one of Radarr/Sonarr must be configured.' },
   { id: 'sonarr', name: 'Sonarr', hue: 200, required: false, desc: 'Leave blank for a movie-only deployment. At least one of Radarr/Sonarr must be configured.' },

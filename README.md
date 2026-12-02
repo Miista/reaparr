@@ -26,22 +26,23 @@ memory of past deletions.
 
 On a configurable cron schedule, each sweep:
 
-1. Asks Jellyfin's Activity Log for every item whose most recent
-   `VideoPlaybackStopped` event is older than the grace period (set A).
-   `VideoPlaybackStopped` fires on any stop, including someone quitting
-   partway through, so this alone doesn't mean "finished."
-2. Asks every Jellyfin user account for the movies/episodes they currently
-   have marked `Played=true` (set B). Any one account having watched a title
-   is enough — it doesn't require every account on the server to agree,
-   since in a multi-user household requiring everyone to finish before
-   cleanup would mean most titles never qualify at all.
-3. Acts only on the intersection, A ∩ B: items that are both currently fully
-   played AND stopped playing a while ago. Because B is re-checked live every
-   sweep, a title that gets unplayed again (started, abandoned, `Played`
-   flips back to false) simply stops appearing in B and is never touched —
-   there is nothing stored to go stale.
+1. Asks every Jellyfin user account for the movies/episodes they currently
+   have marked `Played=true`, together with that user's `LastPlayedDate`.
+   Any one account having watched a title is enough — it doesn't require
+   every account on the server to agree, since in a multi-user household
+   requiring everyone to finish before cleanup would mean most titles never
+   qualify at all. When several accounts have played it, the latest date
+   counts.
+2. Acts only on titles whose latest `LastPlayedDate` is older than the grace
+   period. `Played` is the "finished" signal: Jellyfin only sets it once
+   playback passes its completion threshold or someone marks the title
+   watched, so a film started and abandoned partway is never touched.
+   `LastPlayedDate` only supplies the "when" — it's set on finishing and
+   on a manual mark-watched, and a rewatch bumps it, restarting the grace
+   period. Both are re-read live every sweep, so there is nothing stored to
+   go stale.
 
-For each item in the intersection, Reaparr resolves it to Radarr/Sonarr's own
+For each such item, Reaparr resolves it to Radarr/Sonarr's own
 internal ID before deleting:
 
 - **Movies** resolve to Radarr via the item's TMDB ID.
@@ -49,7 +50,7 @@ internal ID before deleting:
   grouped by series and season, and the series is matched to Sonarr via its
   TVDB ID. A season is only eligible once **every** episode Sonarr tracks
   for it has aired, has a file, and is played in Jellyfin (an episode counts
-  as played if any user played it), and the most recent stop event across
+  as played if any user played it), and the latest `LastPlayedDate` across
   the season's episodes is past the TV grace period. A season that is still
   airing, or has an episode Sonarr hasn't downloaded, is never eligible.
   Deleting a season first unmonitors it (so Sonarr won't re-download it),
@@ -144,10 +145,7 @@ Until Jellyfin, Radarr or Sonarr, and Seerr each have both a URL and an API
 key configured, Reaparr refuses to sweep: it logs which services are
 missing, and the dashboard shows a "not running" banner naming them. The
 dashboard itself stays up so you can configure them there.
-- Developed and tested against Jellyfin 10.11.x. Jellyfin's Activity Log
-  endpoint has no server-side event-type or date-range filter on this
-  version — Reaparr fetches and filters it client-side, which is fine at
-  household scale but worth knowing if you're auditing API traffic.
+- Developed and tested against Jellyfin 10.11.x.
 
 ## Configuration
 
@@ -172,8 +170,8 @@ setting's key upper-cased, with `.` replaced by `_`.
 | `REAPARR_SETTING_SONARR_API_KEY` | — | Sonarr API key. See the Radarr API key above |
 | `REAPARR_SETTING_SEERR_URL` | `http://seerr:5055` | Seerr base URL — see "Seerr cleanup" above |
 | `REAPARR_SETTING_SEERR_API_KEY` | — | Seerr API key. Required for sweeps to run |
-| `REAPARR_SETTING_MOVIES_GRACE_PERIOD` | `7d` | How long after the last `VideoPlaybackStopped` event a still-played movie must wait before deletion (the grace period — see below) |
-| `REAPARR_SETTING_TV_GRACE_PERIOD` | `7d` | Same, for TV seasons, measured from the last stop of any episode in the season — configured independently of the movies grace period |
+| `REAPARR_SETTING_MOVIES_GRACE_PERIOD` | `7d` | How long after its last play (`LastPlayedDate`) a still-played movie must wait before deletion (the grace period — see below) |
+| `REAPARR_SETTING_TV_GRACE_PERIOD` | `7d` | Same, for TV seasons, measured from the last play of any episode in the season — configured independently of the movies grace period |
 | `REAPARR_SETTING_POLL_SCHEDULE` | `@hourly` | Cron expression or descriptor (`@hourly`, `@daily`, `0 */6 * * *`, ...) for how often to sweep |
 | `REAPARR_SETTING_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
 | `REAPARR_SETTING_KEEP_TAG` | `reaparr-keep` | Radarr/Sonarr tag marking keepers — see "Keepers" below |

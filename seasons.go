@@ -21,7 +21,7 @@ type seasonGroup struct {
 	seriesName       string
 	season           int
 	played           map[int]bool // episode numbers played in Jellyfin
-	stoppedAt        time.Time    // latest stop event across the season's episodes
+	stoppedAt        time.Time    // latest LastPlayedDate across the season's episodes
 	stopped          bool
 }
 
@@ -33,7 +33,7 @@ func seasonItemID(jellyfinSeriesID string, season int) string {
 
 // groupPlayedEpisodes buckets played episodes by series and season, sorted
 // by series name then season for a stable dashboard order.
-func (s *sweeper) groupPlayedEpisodes(items []jellyfinItem, latestStop map[string]time.Time) []*seasonGroup {
+func (s *sweeper) groupPlayedEpisodes(items []jellyfinItem) []*seasonGroup {
 	groups := map[string]*seasonGroup{}
 	for _, item := range items {
 		if item.Type != "Episode" {
@@ -63,8 +63,8 @@ func (s *sweeper) groupPlayedEpisodes(items []jellyfinItem, latestStop map[strin
 			g.played[ep] = true
 		}
 
-		if stoppedAt, ok := latestStop[item.ID]; ok && (!g.stopped || stoppedAt.After(g.stoppedAt)) {
-			g.stoppedAt = stoppedAt
+		if lp := item.UserData.LastPlayedDate; lp != nil && (!g.stopped || lp.After(g.stoppedAt)) {
+			g.stoppedAt = *lp
 			g.stopped = true
 		}
 	}
@@ -139,7 +139,7 @@ func (s *sweeper) evaluateSeason(g *seasonGroup, now time.Time, safety hardlinkS
 		return dueItem{}, false
 	}
 	if !g.stopped {
-		s.log.Debug().Msg(fmt.Sprintf("'%s' has played episodes but no stop event in jellyfin's activity log, skipping", title))
+		s.log.Info().Msg(fmt.Sprintf("'%s' has played episodes but jellyfin has no last-played date for any of them, skipping", title))
 		return dueItem{}, false
 	}
 	d := dueItem{

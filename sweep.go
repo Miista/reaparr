@@ -22,22 +22,23 @@ const (
 // sweep independently re-derives everything it needs to know from live
 // Jellyfin data, rather than remembering anything about a prior sweep.
 //
-// A sweep does three things:
-//  1. Ask Jellyfin's Activity Log for every item with a VideoPlaybackStopped
-//     event older than the grace period (set A).
-//  2. Ask Jellyfin for every item every user currently has Played=true (set B).
-//  3. For each movie in A ∩ B, resolve it to Radarr's own ID (via TMDB) and
-//     delete it. Episodes are grouped into seasons and a season is only
-//     deleted once it is entirely watched — see seasons.go.
+// A sweep does two things:
+//  1. Ask Jellyfin for every item each counted user currently has
+//     Played=true, with that user's LastPlayedDate. Across users the latest
+//     date wins.
+//  2. For each movie whose latest LastPlayedDate is older than the grace
+//     period, resolve it to Radarr's own ID (via TMDB) and delete it.
+//     Episodes are grouped into seasons and a season is only deleted once
+//     it is entirely watched — see seasons.go.
 //
-// The intersection is what makes this safe: A alone doesn't mean
-// "finished" (VideoPlaybackStopped fires on any stop, including someone
-// quitting partway through), and B alone doesn't tell you when. Only items
-// that are BOTH currently fully played AND stopped playing a while ago are
-// acted on. Because B is re-checked live every sweep, a title that gets
-// unplayed again (started, abandoned, Played flips back to false) simply
-// stops appearing in B and is never touched — there is nothing stored to
-// go stale.
+// Played is the "finished" signal: Jellyfin only sets it past its
+// completion threshold or on a manual mark-watched, so a started-and-
+// abandoned title is never a candidate. LastPlayedDate only supplies the
+// "when". Both are re-read live every sweep, so a title that gets unplayed
+// simply stops appearing — there is nothing stored to go stale. (This used
+// to take the time from the activity log's VideoPlaybackStopped events, but
+// clients that never report a stop, and titles marked watched by hand, then
+// never became candidates at all.)
 //
 // Restarting the container is a safe, complete reset: with no persisted
 // state, a fresh process performs a fresh, fully-correct sweep immediately
@@ -203,18 +204,6 @@ func (s *sweeper) findCandidates() ([]dueItem, error) {
 func (s *sweeper) collectCandidates(ignoreKeep bool) ([]dueItem, error) {
 	safety := s.checkHardlinkSafety()
 
-	allowed, err := s.allowedUserIDs()
-	if err != nil {
-		s.log.Error().Msg(fmt.Sprintf("could not resolve the configured jellyfin users this sweep, will try again next time: %v", err))
-		return nil, err
-	}
-	latestStop, err := s.jellyfin.latestStopEvents(allowed)
-	if err != nil {
-		s.log.Error().Msg(fmt.Sprintf("could not read jellyfin's activity log this sweep, will try again next time: %v", err))
-		return nil, err
-	}
-	s.log.Debug().Msg(fmt.Sprintf("jellyfin's activity log mentions %d distinct items (played or not, recently stopped or long ago)", len(latestStop)))
-
 	playedItems, err := s.currentlyPlayedItems()
 	if err != nil {
 		s.log.Error().Msg(fmt.Sprintf("could not check jellyfin's current watched state this sweep, will try again next time: %v", err))
@@ -241,14 +230,13 @@ func (s *sweeper) collectCandidates(ignoreKeep bool) ([]dueItem, error) {
 		if item.Type != "Movie" {
 			continue
 		}
-		stoppedAt, stopped := latestStop[item.ID]
-		if d, ok := s.evaluateMovie(item, stoppedAt, stopped, now, safety, keep); ok {
+		if d, ok := s.evaluateMovie(item, now, safety, keep); ok {
 			due = append(due, d)
 		}
 	}
 
 	lookups := newSonarrLookups(s)
-	for _, g := range s.groupPlayedEpisodes(playedItems, latestStop) {
+	for _, g := range s.groupPlayedEpisodes(playedItems) {
 		if d, ok := s.evaluateSeason(g, now, safety, lookups, keep); ok {
 			due = append(due, d)
 		}
@@ -286,14 +274,15 @@ func (s *sweeper) findOneCandidate(id string) (dueItem, bool, error) {
 }
 
 // evaluateMovie is the per-movie core of findCandidates' matching
-// algorithm. ok=false means this movie isn't a candidate at all (no stop
-// event yet, or Radarr isn't configured); a movie still within its grace
-// period is a candidate with due=false.
-func (s *sweeper) evaluateMovie(item jellyfinItem, stoppedAt time.Time, stopped bool, now time.Time, safety hardlinkSafety, keep keepTagIDs) (dueItem, bool) {
-	if !stopped {
-		s.log.Debug().Msg(fmt.Sprintf("'%s' is played but has no stop event in jellyfin's activity log, skipping", item.Name))
+// algorithm. ok=false means this movie isn't a candidate at all (no
+// last-played date, or Radarr isn't configured); a movie still within its
+// grace period is a candidate with due=false.
+func (s *sweeper) evaluateMovie(item jellyfinItem, now time.Time, safety hardlinkSafety, keep keepTagIDs) (dueItem, bool) {
+	if item.UserData.LastPlayedDate == nil {
+		s.log.Info().Msg(fmt.Sprintf("'%s' is played but jellyfin has no last-played date for it, skipping", item.Name))
 		return dueItem{}, false
 	}
+	stoppedAt := *item.UserData.LastPlayedDate
 
 	if !s.arr.hasRadarr() {
 		s.log.Debug().Msg(fmt.Sprintf("radarr isn't configured, ignoring watched movie '%s'", item.Name))
@@ -487,27 +476,6 @@ func (s *sweeper) filterUsers(users []jellyfinUser) ([]jellyfinUser, error) {
 	return kept, nil
 }
 
-// allowedUserIDs is the set of normalized IDs of the users that count, or
-// nil when no filter is configured (every user counts).
-func (s *sweeper) allowedUserIDs() (map[string]bool, error) {
-	if len(s.jellyfinUsers) == 0 {
-		return nil, nil
-	}
-	users, err := s.jellyfin.users()
-	if err != nil {
-		return nil, err
-	}
-	users, err = s.filterUsers(users)
-	if err != nil {
-		return nil, err
-	}
-	ids := make(map[string]bool, len(users))
-	for _, u := range users {
-		ids[normalizeUserID(u.ID)] = true
-	}
-	return ids, nil
-}
-
 // parseUserList splits a comma-separated user list, dropping blanks.
 func parseUserList(raw string) []string {
 	var out []string
@@ -533,7 +501,7 @@ func (s *sweeper) currentlyPlayedItems() ([]jellyfinItem, error) {
 	}
 	s.log.Debug().Msg(fmt.Sprintf("found %d jellyfin users to check", len(users)))
 
-	seen := make(map[string]bool)
+	seen := make(map[string]int) // item ID -> index in items
 	var items []jellyfinItem
 	for _, u := range users {
 		userItems, err := s.jellyfin.playedItems(u.ID)
@@ -547,14 +515,25 @@ func (s *sweeper) currentlyPlayedItems() ([]jellyfinItem, error) {
 		}
 
 		for _, item := range userItems {
-			if seen[item.ID] {
-				continue // another user already has this played; either is sufficient
+			i, ok := seen[item.ID]
+			if !ok {
+				seen[item.ID] = len(items)
+				items = append(items, item)
+				continue
 			}
-			seen[item.ID] = true
-			items = append(items, item)
+			// Another user also has it played; either is sufficient, but the
+			// grace period counts from whoever played it most recently.
+			if laterDate(item.UserData.LastPlayedDate, items[i].UserData.LastPlayedDate) {
+				items[i].UserData.LastPlayedDate = item.UserData.LastPlayedDate
+			}
 		}
 	}
 	return items, nil
+}
+
+// laterDate reports whether a is set and after b (or b is unset).
+func laterDate(a, b *time.Time) bool {
+	return a != nil && (b == nil || a.After(*b))
 }
 
 // hardlinkSafety records, per sweep, whether each configured service's
